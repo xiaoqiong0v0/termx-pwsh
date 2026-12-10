@@ -128,6 +128,23 @@ namespace Microsoft.PowerShell
             /// <returns>Process-style exit code for the completed command.</returns>
             private int GetCommandExitCode(Exception exceptionThrown)
             {
+                if (exceptionThrown is System.Management.Automation.ExitException exit)
+                {
+                    return exit.Argument switch
+                    {
+                        int code => code,
+                        long code when code >= int.MinValue && code <= int.MaxValue => (int)code,
+                        _ => 0,
+                    };
+                }
+
+                // `exit N` calls SetShouldExit before the host loop returns; the
+                // runspace is already closing, so $?/LASTEXITCODE are unavailable.
+                if (_parent._setShouldExitCalled)
+                {
+                    return _parent._exitCodeFromRunspace;
+                }
+
                 if (exceptionThrown != null)
                 {
                     return 1;
