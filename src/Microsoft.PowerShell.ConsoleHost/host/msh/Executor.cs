@@ -156,6 +156,30 @@ namespace Microsoft.PowerShell
         }
 
         /// <summary>
+        /// Executes a command asynchronously while recording a different text
+        /// in command history. Relay rewriting uses this to run the rewritten
+        /// command while history keeps the user's original input.
+        /// </summary>
+        /// <param name="command">The command to execute.</param>
+        /// <param name="historyLine">The text recorded in history.</param>
+        /// <param name="exceptionThrown">Receives any execution exception.</param>
+        /// <param name="options">Options to govern the execution.</param>
+        internal void ExecuteCommandAsyncWithHistory(string command, string historyLine, out Exception exceptionThrown, ExecutionOptions options)
+        {
+            Dbg.Assert(!useNestedPipelines, "can't async invoke a nested pipeline");
+            Dbg.Assert(!string.IsNullOrEmpty(command), "command should have a value");
+
+            bool addToHistory = (options & ExecutionOptions.AddToHistory) > 0;
+            Pipeline tempPipeline = _parent.RunspaceRef.CreatePipeline(command, addToHistory, false);
+            if (historyLine != null)
+            {
+                tempPipeline.SetHistoryString(historyLine);
+            }
+
+            ExecuteCommandAsyncHelper(tempPipeline, out exceptionThrown, options);
+        }
+
+        /// <summary>
         /// Executes a pipeline in the console when we are running asnyc.
         /// </summary>
         /// <param name="tempPipeline">
@@ -317,6 +341,29 @@ namespace Microsoft.PowerShell
             Dbg.Assert(!string.IsNullOrEmpty(command), "command should have a value");
 
             Pipeline tempPipeline = CreatePipeline(command, (options & ExecutionOptions.AddToHistory) > 0);
+
+            return ExecuteCommandHelper(tempPipeline, out exceptionThrown, options);
+        }
+
+        /// <summary>
+        /// Executes a command synchronously while recording a different text
+        /// in command history. Relay rewriting uses this to run the rewritten
+        /// command while history keeps the user's original input.
+        /// </summary>
+        /// <param name="command">The command to execute.</param>
+        /// <param name="historyLine">The text recorded in history.</param>
+        /// <param name="exceptionThrown">Receives any execution exception.</param>
+        /// <param name="options">Options to govern the execution.</param>
+        /// <returns>The object stream resulting from the execution. May be null.</returns>
+        internal Collection<PSObject> ExecuteCommandWithHistory(string command, string historyLine, out Exception exceptionThrown, ExecutionOptions options)
+        {
+            Dbg.Assert(!string.IsNullOrEmpty(command), "command should have a value");
+
+            Pipeline tempPipeline = CreatePipeline(command, (options & ExecutionOptions.AddToHistory) > 0);
+            if (historyLine != null)
+            {
+                tempPipeline.SetHistoryString(historyLine);
+            }
 
             return ExecuteCommandHelper(tempPipeline, out exceptionThrown, options);
         }

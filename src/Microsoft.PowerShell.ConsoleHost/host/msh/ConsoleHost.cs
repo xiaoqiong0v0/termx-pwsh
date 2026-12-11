@@ -2777,7 +2777,26 @@ namespace Microsoft.PowerShell
                             // withheld and the pending record is cancelled instead.
                             bool commandStarted = BeforeCommand(line);
 
-                            if (_parent.IsRunningAsync && !_parent.IsNested)
+                            // A bare managed shell is executed through the
+                            // termx relay; history still records the original
+                            // input. Everything else keeps the normal path.
+                            string relayLine = null;
+                            bool relayRewritten = commandStarted
+                                && !_parent.IsRunspacePushed
+                                && ConsoleHostRelay.TryRewrite(line, _parent.Runspace, out relayLine);
+
+                            if (relayRewritten)
+                            {
+                                if (_parent.IsRunningAsync && !_parent.IsNested)
+                                {
+                                    _exec.ExecuteCommandAsyncWithHistory(relayLine, line, out e, Executor.ExecutionOptions.AddOutputter | Executor.ExecutionOptions.AddToHistory);
+                                }
+                                else
+                                {
+                                    _exec.ExecuteCommandWithHistory(relayLine, line, out e, Executor.ExecutionOptions.AddOutputter | Executor.ExecutionOptions.AddToHistory);
+                                }
+                            }
+                            else if (_parent.IsRunningAsync && !_parent.IsNested)
                             {
                                 _exec.ExecuteCommandAsync(line, out e, Executor.ExecutionOptions.AddOutputter | Executor.ExecutionOptions.AddToHistory);
                             }
