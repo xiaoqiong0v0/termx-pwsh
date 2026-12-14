@@ -3,9 +3,11 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Management.Automation;
 using System.Management.Automation.Language;
 using System.Management.Automation.Runspaces;
+using System.Text;
 
 namespace Microsoft.PowerShell
 {
@@ -127,6 +129,135 @@ namespace Microsoft.PowerShell
         }
 
         /// <summary>
+        /// Rewrite <c>Start-Process -NoNewWindow</c> into a detached relay child
+        /// session. That form inherits the parent console and can write to the
+        /// parent PTY after the originating command has finished.
+        /// </summary>
+        /// <param name="line">Original input line.</param>
+        /// <param name="runspace">Runspace used to resolve the cmdlet.</param>
+        /// <param name="rewritten">Relay command line when rewritten.</param>
+        /// <returns>True when the line must run through termx-relay.</returns>
+        internal static bool TryRewriteStartProcess(string line, Runspace runspace, out string rewritten)
+        {
+            rewritten = null;
+            if (runspace == null
+                || runspace is not LocalRunspace
+                || string.IsNullOrWhiteSpace(line)
+                || !TryGetStartProcessCommand(line, out CommandAst command))
+            {
+                return false;
+            }
+
+            // Keep object/file redirection semantics untouched: those paths do
+            // not inherit the parent console, and rewriting them would change
+            // the pipeline result the caller can observe.
+            if (HasParameter(command, "PassThru")
+                || HasParameter(command, "RedirectStandardOutput")
+                || HasParameter(command, "RedirectStandardError")
+                || HasParameter(command, "RedirectStandardInput")
+                || HasParameter(command, "WhatIf")
+                || HasParameter(command, "Confirm")
+                || !HasParameter(command, "NoNewWindow"))
+            {
+                return false;
+            }
+
+            string name = command.GetCommandName();
+            if (!string.Equals(name, "Start-Process", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            // If discovery is available, keep aliases/functions out. It can be
+            // null before the management module is imported; the exact literal
+            // name above still identifies the built-in cmdlet.
+            CommandInfo effective = ResolveEffectiveCommand(runspace, name);
+            if (effective != null
+                && (!(effective is CmdletInfo cmdlet)
+                    || !cmdlet.Name.Equals("Start-Process", StringComparison.OrdinalIgnoreCase)))
+            {
+                return false;
+            }
+
+            string relayPath = Environment.GetEnvironmentVariable(RelayPathVariable);
+            string configDir = Environment.GetEnvironmentVariable(ConfigDirVariable);
+            string sessionId = Environment.GetEnvironmentVariable(SessionIdVariable);
+            string host = Environment.ProcessPath ?? CurrentProcessPath();
+            if (string.IsNullOrWhiteSpace(relayPath)
+                || string.IsNullOrWhiteSpace(configDir)
+                || string.IsNullOrWhiteSpace(sessionId)
+                || string.IsNullOrWhiteSpace(host))
+            {
+                return false;
+            }
+
+            string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(line));
+            rewritten = "& "
+                + Quote(relayPath)
+                + " --detach --native --allow-resource --config-dir "
+                + Quote(configDir)
+                + " --parent "
+                + Quote(sessionId)
+                + " -- "
+                + Quote(host)
+                + " -NoLogo -NoProfile -EncodedCommand "
+                + Quote(encoded);
+            return true;
+        }
+
+        /// <summary>
+        /// Parse a line that is exactly one non-background command.
+        /// </summary>
+        /// <param name="line">Input line.</param>
+        /// <param name="command">Parsed command AST.</param>
+        /// <returns>True when the line is one foreground command.</returns>
+        private static bool TryGetStartProcessCommand(string line, out CommandAst command)
+        {
+            command = null;
+            ScriptBlockAst script = Parser.ParseInput(line, out _, out ParseError[] errors);
+            if (errors.Length != 0
+                || script?.EndBlock?.Statements == null
+                || script.EndBlock.Statements.Count != 1)
+            {
+                return false;
+            }
+
+            if (!(script.EndBlock.Statements[0] is PipelineAst pipeline)
+                || pipeline.Background
+                || pipeline.PipelineElements.Count != 1
+                || !(pipeline.PipelineElements[0] is CommandAst parsed)
+                || parsed.Redirections.Count != 0
+                || parsed.InvocationOperator != TokenKind.Unknown)
+            {
+                return false;
+            }
+
+            command = parsed;
+            return true;
+        }
+
+        /// <summary>
+        /// Check whether a command has a named parameter; PowerShell allows
+        /// unambiguous prefixes, so exact and prefix matches are accepted.
+        /// </summary>
+        /// <param name="command">Parsed command.</param>
+        /// <param name="name">Canonical parameter name.</param>
+        /// <returns>True when the parameter is present.</returns>
+        private static bool HasParameter(CommandAst command, string name)
+        {
+            foreach (CommandElementAst element in command.CommandElements)
+            {
+                if (element is CommandParameterAst parameter
+                    && name.StartsWith(parameter.ParameterName, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        /// <summary>
         /// Extract the command name only when the line is exactly one bare
         /// pipeline with one command and no arguments.
         /// </summary>
@@ -197,6 +328,23 @@ namespace Microsoft.PowerShell
             try
             {
                 return runspace.SessionStateProxy.InvokeCommand.GetCommand(name, CommandTypes.All);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// Current host executable; falls back for hosts where
+        /// <see cref="Environment.ProcessPath"/> is unavailable.
+        /// </summary>
+        /// <returns>Executable path, or null when discovery fails.</returns>
+        private static string CurrentProcessPath()
+        {
+            try
+            {
+                return Process.GetCurrentProcess().MainModule?.FileName;
             }
             catch
             {

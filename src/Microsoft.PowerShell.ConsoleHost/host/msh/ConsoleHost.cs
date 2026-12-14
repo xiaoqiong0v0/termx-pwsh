@@ -2783,7 +2783,8 @@ namespace Microsoft.PowerShell
                             string relayLine = null;
                             bool relayRewritten = commandStarted
                                 && !_parent.IsRunspacePushed
-                                && ConsoleHostRelay.TryRewrite(line, _parent.Runspace, out relayLine);
+                                && (ConsoleHostRelay.TryRewrite(line, _parent.Runspace, out relayLine)
+                                    || ConsoleHostRelay.TryRewriteStartProcess(line, _parent.Runspace, out relayLine));
 
                             if (relayRewritten)
                             {
