@@ -24,6 +24,16 @@ namespace Microsoft.PowerShell
         private const string RuntimeIdVariable = "TERMX_RUNTIME_ID";
 
         /// <summary>
+        /// Built-in cmdlet that owns <c>-NoNewWindow</c> isolation.
+        /// </summary>
+        private const string StartProcessCmdletName = "Start-Process";
+
+        /// <summary>
+        /// Maximum hops followed while walking an alias chain to its target.
+        /// </summary>
+        private const int MaxAliasDepth = 8;
+
+        /// <summary>
         /// Shells whose bare invocation starts an interactive child session.
         /// </summary>
         private static bool s_missingRelayWarned;
@@ -40,6 +50,23 @@ namespace Microsoft.PowerShell
             "zsh",
             "fish",
         };
+
+        /// <summary>
+        /// Built-in aliases of <see cref="StartProcessCmdletName"/>. The
+        /// rewrite re-runs the original line in a fresh <c>-NoProfile</c>
+        /// host, so only names that exist in a default session may be taken
+        /// over; a session-defined alias or function is not on this list.
+        /// </summary>
+        private static readonly HashSet<string> s_startProcessAliases = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "start",
+            "saps",
+        };
+
+        /// <summary>
+        /// Guard so a repeated <c>-NoNewWindow -PassThru</c> warns only once.
+        /// </summary>
+        private static bool s_passThruWarned;
 
         /// <summary>
         /// Rewrite a bare managed shell command to launch termx-relay.
@@ -131,7 +158,9 @@ namespace Microsoft.PowerShell
         /// <summary>
         /// Rewrite <c>Start-Process -NoNewWindow</c> into a detached relay child
         /// session. That form inherits the parent console and can write to the
-        /// parent PTY after the originating command has finished.
+        /// parent PTY after the originating command has finished. The built-in
+        /// aliases <c>start</c> and <c>saps</c> are rewritten too, as long as
+        /// they still resolve to the built-in cmdlet.
         /// </summary>
         /// <param name="line">Original input line.</param>
         /// <param name="runspace">Runspace used to resolve the cmdlet.</param>
@@ -148,11 +177,18 @@ namespace Microsoft.PowerShell
                 return false;
             }
 
+            // Command discovery decides, never the typed text: a shadowing
+            // alias/function keeps its own behavior and is never taken over.
+            if (!IsStartProcessCommand(runspace, command.GetCommandName()))
+            {
+                return false;
+            }
+
             // Keep object/file redirection semantics untouched: those paths do
             // not inherit the parent console, and rewriting them would change
-            // the pipeline result the caller can observe.
-            if (HasParameter(command, "PassThru")
-                || HasParameter(command, "RedirectStandardOutput")
+            // the pipeline result the caller can observe. -NoNewWindow is the
+            // only form that inherits the parent console.
+            if (HasParameter(command, "RedirectStandardOutput")
                 || HasParameter(command, "RedirectStandardError")
                 || HasParameter(command, "RedirectStandardInput")
                 || HasParameter(command, "WhatIf")
@@ -162,20 +198,15 @@ namespace Microsoft.PowerShell
                 return false;
             }
 
-            string name = command.GetCommandName();
-            if (!string.Equals(name, "Start-Process", StringComparison.OrdinalIgnoreCase))
+            // -NoNewWindow -PassThru must hand the caller a real Process
+            // object, so the command cannot move into a detached child
+            // session. It runs in place (history keeps the original line) and
+            // the current command is declared output-uncertain: without
+            // isolation its output may still reach the parent session.
+            if (HasParameter(command, "PassThru"))
             {
-                return false;
-            }
-
-            // If discovery is available, keep aliases/functions out. It can be
-            // null before the management module is imported; the exact literal
-            // name above still identifies the built-in cmdlet.
-            CommandInfo effective = ResolveEffectiveCommand(runspace, name);
-            if (effective != null
-                && (!(effective is CmdletInfo cmdlet)
-                    || !cmdlet.Name.Equals("Start-Process", StringComparison.OrdinalIgnoreCase)))
-            {
+                ConsoleHost.MarkOutputUncertain();
+                WarnPassThruNotIsolated();
                 return false;
             }
 
@@ -203,6 +234,71 @@ namespace Microsoft.PowerShell
                 + " -NoLogo -NoProfile -EncodedCommand "
                 + Quote(encoded);
             return true;
+        }
+
+        /// <summary>
+        /// Resolve a typed command name to the built-in <c>Start-Process</c>
+        /// cmdlet. Alias chains are walked through <see cref="AliasInfo"/>;
+        /// only the cmdlet name and its built-in aliases are eligible, so a
+        /// session-defined alias/function can never take over the rewrite.
+        /// </summary>
+        /// <param name="runspace">Runspace used for command discovery.</param>
+        /// <param name="name">Typed command name, possibly an alias.</param>
+        /// <returns>True when the name is the built-in Start-Process cmdlet.</returns>
+        private static bool IsStartProcessCommand(Runspace runspace, string name)
+        {
+            if (string.IsNullOrEmpty(name))
+            {
+                return false;
+            }
+
+            // The rewritten line is re-run verbatim in a fresh -NoProfile
+            // host, where a session-defined alias/function does not exist.
+            bool builtinName = name.Equals(StartProcessCmdletName, StringComparison.OrdinalIgnoreCase)
+                || s_startProcessAliases.Contains(name);
+            if (!builtinName)
+            {
+                return false;
+            }
+
+            CommandInfo effective = ResolveEffectiveCommand(runspace, name);
+            for (int depth = 0; effective is AliasInfo alias && depth < MaxAliasDepth; depth++)
+            {
+                // ResolvedCommand can be null until the target cmdlet has been
+                // looked up once in this session, so fall back to resolving the
+                // alias definition through the same discovery path.
+                effective = alias.ResolvedCommand ?? ResolveEffectiveCommand(runspace, alias.Definition);
+            }
+
+            if (effective == null)
+            {
+                // Discovery can be unavailable/lazy before the management
+                // module is imported; only the built-in cmdlet name and the
+                // two default aliases are accepted. A shadowing alias is
+                // returned by discovery and therefore does not take this path.
+                return name.Equals(StartProcessCmdletName, StringComparison.OrdinalIgnoreCase)
+                    || s_startProcessAliases.Contains(name);
+            }
+
+            return effective is CmdletInfo cmdlet
+                && cmdlet.Name.Equals(StartProcessCmdletName, StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>
+        /// Tell the user once that <c>-NoNewWindow -PassThru</c> could not be
+        /// isolated, so its output may still reach the parent session.
+        /// </summary>
+        private static void WarnPassThruNotIsolated()
+        {
+            if (s_passThruWarned)
+            {
+                return;
+            }
+
+            s_passThruWarned = true;
+            Console.Error.WriteLine(
+                "termx: -NoNewWindow -PassThru 无法隔离，子进程输出可能污染父会话 / "
+                + "-NoNewWindow -PassThru is not isolated; child output may pollute the parent session");
         }
 
         /// <summary>

@@ -54,6 +54,16 @@ namespace Microsoft.PowerShell
         }
 
         /// <summary>
+        /// 把当前命令标为输出不确定：该命令无法隔离执行，D 帧会带
+        /// dropped=true，transcript 随之标 incomplete。必须在 C 之后、D 之前
+        /// 调用；没有活动命令时是 no-op，不会影响下一条命令。
+        /// </summary>
+        internal static void MarkOutputUncertain()
+        {
+            s_shellEvents.MarkCurrentCommandUncertain();
+        }
+
+        /// <summary>
         /// Command-boundary bookkeeping for the out-of-band event channel.
         /// Lives here (not in ConsoleHost.cs) so upstream merges only see two
         /// short call sites inside the input loop.
@@ -441,6 +451,29 @@ namespace Microsoft.PowerShell
                     }
                     offset += length;
                 }
+            }
+        }
+
+        /// <summary>
+        /// 在 command lock 内把当前命令标为输出不确定：D 会据此带上
+        /// dropped=true，service 再把 transcript 标 incomplete。调用必须发生在
+        /// C 之后、D 之前；没有活动命令时不设置任何标记，避免泄漏到下一条命令。
+        /// </summary>
+        internal void MarkCurrentCommandUncertain()
+        {
+            if (!_enabled)
+            {
+                return;
+            }
+
+            lock (_commandLock)
+            {
+                if (string.IsNullOrEmpty(_currentCommandId))
+                {
+                    return;
+                }
+
+                _syncFailed = true;
             }
         }
 
