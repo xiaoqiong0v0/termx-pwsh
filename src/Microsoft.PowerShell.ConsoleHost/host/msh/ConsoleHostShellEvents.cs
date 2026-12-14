@@ -12,6 +12,7 @@ using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace Microsoft.PowerShell
 {
@@ -74,6 +75,10 @@ namespace Microsoft.PowerShell
                     return false;
                 }
 
+                // C 之前先做带外同步：回显/prompt 已被 service 排空后才发 C，
+                // C/D 窗口内才只剩命令输出。同步失败只降级，不阻塞命令执行。
+                s_shellEvents.RequestSync(ConsoleHostShellEventChannel.SyncTimeoutMilliseconds);
+
                 WriteShellEvent(
                     "C",
                     command: line,
@@ -112,6 +117,11 @@ namespace Microsoft.PowerShell
                 // event pipe before D. The write path owns the drain while
                 // holding the command lock, so another thread cannot enqueue
                 // O after D. This is event-queue drain, not a timing boundary.
+                //
+                // D 之前再做一次带外同步：service 屏障并把本命令已产生的
+                // Output 真正应用后才回 K；失败由 D 的 dropped 标记降级。
+                s_shellEvents.RequestSync(ConsoleHostShellEventChannel.SyncTimeoutMilliseconds);
+
                 WriteShellEvent(
                     "D",
                     GetCommandExitCode(e),
@@ -224,6 +234,12 @@ namespace Microsoft.PowerShell
         private const int ConnectTimeoutMilliseconds = 3000;
         private const int OutputDrainTimeoutMilliseconds = 2000;
 
+        /// <summary>
+        /// 单次 sync 往返的上限（ms）。service 侧屏障预算更小，超时即降级。
+        /// </summary>
+        internal const int SyncTimeoutMilliseconds = 2000;
+        private const int SyncReadTimeoutMilliseconds = 3000;
+
         private readonly BlockingCollection<string> _queue =
             new BlockingCollection<string>(new ConcurrentQueue<string>(), MaxQueuedEvents);
 
@@ -231,8 +247,13 @@ namespace Microsoft.PowerShell
         private readonly string _token;
         private readonly object _commandLock = new object();
         private readonly object _outputDrainLock = new object();
+        private readonly ConcurrentDictionary<string, TaskCompletionSource<bool>> _pendingSyncs =
+            new ConcurrentDictionary<string, TaskCompletionSource<bool>>();
+
         private int _pendingOutput;
         private bool _outputDropped;
+        private bool _syncFailed;
+        private bool _lastSyncOk = true;
         private volatile bool _enabled;
         private string _currentCommandId;
 
@@ -292,6 +313,9 @@ namespace Microsoft.PowerShell
                     {
                         _currentCommandId = commandId;
                         _outputDropped = false;
+                        // C 之前的 sync 失败不能被 C 的命令初始化清掉：D 仍需
+                        // 把该命令标为 incomplete。
+                        _syncFailed = !_lastSyncOk;
                         TryEnqueue(BuildLine(kind, code, commandId, command, startedAtMs, null));
                     }
                     return;
@@ -311,8 +335,11 @@ namespace Microsoft.PowerShell
                         // guard; D is still enqueued after it expires.
                         WaitForOutputDrain(OutputDrainTimeoutMilliseconds);
 
-                        bool dropped = _outputDropped;
+                        // dropped = 有 O 帧被丢弃，或 C 前/D 前任一 sync 失败；
+                        // 现有字段即表达“该命令不完整”，不新增协议字段。
+                        bool dropped = _outputDropped || _syncFailed || !_lastSyncOk;
                         _outputDropped = false;
+                        _syncFailed = false;
                         TryEnqueue(BuildLine(kind, code, commandId, null, null, endedAtMs, dropped));
                     }
                     return;
@@ -440,17 +467,126 @@ namespace Microsoft.PowerShell
             }
         }
 
+        /// <summary>
+        /// Send a `S` sync request and wait for the matching `K` ack. The
+        /// caller must not send C/D (or write a prompt) until this returns.
+        /// Returns false on timeout/disconnect; the caller then degrades the
+        /// command to incomplete instead of claiming precision.
+        /// </summary>
+        /// <param name="timeoutMilliseconds">Bounded wait for the ack.</param>
+        /// <returns>True when service acknowledged success.</returns>
+        internal bool RequestSync(int timeoutMilliseconds)
+        {
+            if (!_enabled)
+            {
+                // Non-injected hosts have no channel and no transcript to guard.
+                _lastSyncOk = true;
+                return true;
+            }
+
+            string id = Guid.NewGuid().ToString("N");
+            TaskCompletionSource<bool> pending = new TaskCompletionSource<bool>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            _pendingSyncs[id] = pending;
+
+            bool ok;
+            if (!TryEnqueue(BuildLine("S", null, id, null, null, null)))
+            {
+                _pendingSyncs.TryRemove(id, out _);
+                ok = false;
+            }
+            else
+            {
+                try
+                {
+                    ok = pending.Task.Wait(timeoutMilliseconds) && pending.Task.Result;
+                }
+                catch
+                {
+                    ok = false;
+                }
+                finally
+                {
+                    _pendingSyncs.TryRemove(id, out _);
+                }
+            }
+
+            lock (_commandLock)
+            {
+                _lastSyncOk = ok;
+            }
+            return ok;
+        }
+
+        /// <summary>
+        /// Parse one inbound JSON line; only `K` (sync ack) is meaningful here.
+        /// Unknown or malformed frames are ignored, never treated as success.
+        /// </summary>
+        /// <param name="line">One JSON Lines frame from service.</param>
+        private void HandleInboundLine(string line)
+        {
+            if (string.IsNullOrEmpty(line))
+            {
+                return;
+            }
+
+            try
+            {
+                using (JsonDocument document = JsonDocument.Parse(line))
+                {
+                    JsonElement root = document.RootElement;
+                    if (!root.TryGetProperty("event", out JsonElement eventElement)
+                        || eventElement.ValueKind != JsonValueKind.String
+                        || !string.Equals(eventElement.GetString(), "K", StringComparison.Ordinal))
+                    {
+                        return;
+                    }
+
+                    if (!root.TryGetProperty("id", out JsonElement idElement)
+                        || idElement.ValueKind != JsonValueKind.String)
+                    {
+                        return;
+                    }
+
+                    string id = idElement.GetString();
+                    if (string.IsNullOrEmpty(id)
+                        || !_pendingSyncs.TryRemove(id, out TaskCompletionSource<bool> pending))
+                    {
+                        return;
+                    }
+
+                    bool ok = root.TryGetProperty("code", out JsonElement codeElement)
+                        && codeElement.ValueKind == JsonValueKind.Number
+                        && codeElement.TryGetInt32(out int code)
+                        && code == 0;
+                    pending.TrySetResult(ok);
+                }
+            }
+            catch (JsonException)
+            {
+                // Malformed frame: drop it; a real ack still completes the waiter.
+            }
+        }
+
         private void Run()
         {
             try
             {
                 using (Stream stream = Connect(_endpoint))
+                using (StreamReader reader = new StreamReader(stream, new UTF8Encoding(false)))
                 using (StreamWriter writer = new StreamWriter(stream, new UTF8Encoding(false))
                 {
                     AutoFlush = true,
                     NewLine = "\n",
                 })
                 {
+                    // 同步读 ack，避免同一 pipe 上并发 Read/Write 互相阻塞。
+                    // service 的 sync 上限短于该值；超时由 RequestSync 降级。
+                    if (stream.CanTimeout)
+                    {
+                        stream.ReadTimeout = SyncReadTimeoutMilliseconds;
+                    }
+
                     writer.WriteLine(BuildHello(_token));
                     foreach (string line in _queue.GetConsumingEnumerable())
                     {
@@ -464,6 +600,14 @@ namespace Microsoft.PowerShell
                                     _pendingOutput--;
                                 }
                                 Monitor.PulseAll(_outputDrainLock);
+                            }
+                        }
+                        else if (line.Contains("\"event\":\"S\""))
+                        {
+                            string ack = reader.ReadLine();
+                            if (ack != null)
+                            {
+                                HandleInboundLine(ack);
                             }
                         }
                     }
@@ -484,6 +628,11 @@ namespace Microsoft.PowerShell
                 {
                     _pendingOutput = 0;
                     Monitor.PulseAll(_outputDrainLock);
+                }
+                // Wake sync waiters so they degrade instead of blocking.
+                foreach (var entry in _pendingSyncs)
+                {
+                    entry.Value.TrySetResult(false);
                 }
             }
         }
@@ -553,7 +702,7 @@ namespace Microsoft.PowerShell
                 NamedPipeClientStream client = new NamedPipeClientStream(
                     ".",
                     pipeName,
-                    PipeDirection.Out,
+                    PipeDirection.InOut,
                     PipeOptions.None);
                 client.Connect(ConnectTimeoutMilliseconds);
                 return client;
