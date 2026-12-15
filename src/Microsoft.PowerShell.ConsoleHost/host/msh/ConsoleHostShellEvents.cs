@@ -34,9 +34,10 @@ namespace Microsoft.PowerShell
             int? code = null,
             string command = null,
             long? startedAtMs = null,
-            long? endedAtMs = null)
+            long? endedAtMs = null,
+            string ptyWriters = null)
         {
-            s_shellEvents.Write(kind, code, command, startedAtMs, endedAtMs);
+            s_shellEvents.Write(kind, code, command, startedAtMs, endedAtMs, ptyWriters);
         }
 
         /// <summary>
@@ -92,7 +93,8 @@ namespace Microsoft.PowerShell
                 WriteShellEvent(
                     "C",
                     command: line,
-                    startedAtMs: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+                    startedAtMs: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                    ptyWriters: ConsoleHostPtyWriters.Probe());
                 return true;
             }
 
@@ -135,7 +137,8 @@ namespace Microsoft.PowerShell
                 WriteShellEvent(
                     "D",
                     GetCommandExitCode(e),
-                    endedAtMs: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+                    endedAtMs: DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
+                    ptyWriters: ConsoleHostPtyWriters.Probe());
             }
 
             /// <summary>
@@ -303,7 +306,8 @@ namespace Microsoft.PowerShell
             int? code = null,
             string command = null,
             long? startedAtMs = null,
-            long? endedAtMs = null)
+            long? endedAtMs = null,
+            string ptyWriters = null)
         {
             if (!_enabled)
             {
@@ -326,7 +330,14 @@ namespace Microsoft.PowerShell
                         // C 之前的 sync 失败不能被 C 的命令初始化清掉：D 仍需
                         // 把该命令标为 incomplete。
                         _syncFailed = !_lastSyncOk;
-                        TryEnqueue(BuildLine(kind, code, commandId, command, startedAtMs, null));
+                        TryEnqueue(BuildLine(
+                            kind,
+                            code,
+                            commandId,
+                            command,
+                            startedAtMs,
+                            null,
+                            ptyWriters: ptyWriters));
                     }
                     return;
                 }
@@ -350,12 +361,27 @@ namespace Microsoft.PowerShell
                         bool dropped = _outputDropped || _syncFailed || !_lastSyncOk;
                         _outputDropped = false;
                         _syncFailed = false;
-                        TryEnqueue(BuildLine(kind, code, commandId, null, null, endedAtMs, dropped));
+                        TryEnqueue(BuildLine(
+                            kind,
+                            code,
+                            commandId,
+                            null,
+                            null,
+                            endedAtMs,
+                            dropped,
+                            ptyWriters));
                     }
                     return;
                 }
                 default:
-                    line = BuildLine(kind, code, null, null, null, null);
+                    line = BuildLine(
+                        kind,
+                        code,
+                        null,
+                        null,
+                        null,
+                        null,
+                        ptyWriters: ptyWriters);
                     break;
             }
 
@@ -682,7 +708,8 @@ namespace Microsoft.PowerShell
             string command,
             long? startedAtMs,
             long? endedAtMs,
-            bool dropped = false)
+            bool dropped = false,
+            string ptyWriters = null)
         {
             StringBuilder builder = new StringBuilder(128);
             builder.Append("{\"v\":1,\"event\":\"").Append(kind).Append('"');
@@ -721,6 +748,11 @@ namespace Microsoft.PowerShell
             if (dropped)
             {
                 builder.Append(",\"dropped\":true");
+            }
+
+            if (!string.IsNullOrEmpty(ptyWriters))
+            {
+                builder.Append(",\"pty_writers\":").Append(JsonSerializer.Serialize(ptyWriters));
             }
 
             builder.Append('}');

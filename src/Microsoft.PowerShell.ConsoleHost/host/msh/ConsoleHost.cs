@@ -2654,7 +2654,9 @@ namespace Microsoft.PowerShell
                             // 窗口结束；否则并发 PTY 泵可能把 prompt 字节误判成
                             // D 后的后台输出。
                             s_shellEvents.RequestSync(ConsoleHostShellEventChannel.SyncTimeoutMilliseconds);
-                            WriteShellEvent("B");
+                            // prompt 字节已被应用后再探测 A..B 窗口内仍附着
+                            // console 的写者；B 只报告 OS 事实，不解析文本。
+                            WriteShellEvent("B", ptyWriters: ConsoleHostPtyWriters.Probe());
                         }
 
 #if UNIX
