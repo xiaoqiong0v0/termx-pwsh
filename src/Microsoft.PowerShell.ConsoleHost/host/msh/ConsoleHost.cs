@@ -2650,6 +2650,10 @@ namespace Microsoft.PowerShell
                             }
 
                             ui.Write(prompt);
+                            // 让 service 先把 prompt 字节应用完，再把 B 作为 prompt
+                            // 窗口结束；否则并发 PTY 泵可能把 prompt 字节误判成
+                            // D 后的后台输出。
+                            s_shellEvents.RequestSync(ConsoleHostShellEventChannel.SyncTimeoutMilliseconds);
                             WriteShellEvent("B");
                         }
 
@@ -2660,6 +2664,10 @@ namespace Microsoft.PowerShell
                             c.Write(DECCKM_ON);
                         }
 #endif
+
+                        // 输入行回显从 ReadLine 开始；I 之后的 PTY 字节属于
+                        // 输入回显，不是 D 后的后台输出。
+                        WriteShellEvent("I");
 
                         previousResponseWasEmpty = false;
                         // There could be a profile. So there could be a user defined custom readline command
