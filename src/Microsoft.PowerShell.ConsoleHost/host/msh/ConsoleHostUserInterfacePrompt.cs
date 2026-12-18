@@ -91,6 +91,19 @@ namespace Microsoft.PowerShell
         Dictionary<string, PSObject>
         Prompt(string caption, string message, Collection<FieldDescription> descriptions)
         {
+            // host 是唯一知道“这是交互 Prompt 写入”的一方：作用域内的
+            // WriteToConsole 输出 O 帧带 interactive=true；提示文本保留，
+            // 不删除、不做文本过滤或用等待输入启发式猜测。
+            using (ConsoleHost.BeginInteractivePrompt())
+            {
+                return PromptCore(caption, message, descriptions);
+            }
+        }
+
+        private
+        Dictionary<string, PSObject>
+        PromptCore(string caption, string message, Collection<FieldDescription> descriptions)
+        {
             // Need to implement EchoOnPrompt
             HandleThrowOnReadAndPrompt();
 

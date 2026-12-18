@@ -38,6 +38,14 @@ namespace Microsoft.PowerShell
         /// </exception>
         public override int PromptForChoice(string caption, string message, Collection<ChoiceDescription> choices, int defaultChoice)
         {
+            using (ConsoleHost.BeginInteractivePrompt())
+            {
+                return PromptForChoiceCore(caption, message, choices, defaultChoice);
+            }
+        }
+
+        private int PromptForChoiceCore(string caption, string message, Collection<ChoiceDescription> choices, int defaultChoice)
+        {
             HandleThrowOnReadAndPrompt();
 
             if (choices == null)
@@ -162,6 +170,17 @@ namespace Microsoft.PowerShell
         /// </returns>
         /// <seealso cref="System.Management.Automation.Host.PSHostUserInterface.PromptForChoice"/>
         public Collection<int> PromptForChoice(string caption,
+            string message,
+            Collection<ChoiceDescription> choices,
+            IEnumerable<int> defaultChoices)
+        {
+            using (ConsoleHost.BeginInteractivePrompt())
+            {
+                return PromptForChoiceCore(caption, message, choices, defaultChoices);
+            }
+        }
+
+        private Collection<int> PromptForChoiceCore(string caption,
             string message,
             Collection<ChoiceDescription> choices,
             IEnumerable<int> defaultChoices)

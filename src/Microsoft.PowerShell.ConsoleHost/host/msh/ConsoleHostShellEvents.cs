@@ -26,6 +26,47 @@ namespace Microsoft.PowerShell
             ConsoleHostShellEventChannel.CreateFromEnvironment();
 
         /// <summary>
+        /// 当前线程正在执行的 host 交互 Prompt 嵌套深度。线程静态确保
+        /// Prompt 作用域不会泄漏到其他线程；正常或异常退出都由
+        /// <see cref="BeginInteractivePrompt"/> 返回的 using 作用域收尾。
+        /// </summary>
+        [ThreadStatic]
+        private static int t_interactivePromptDepth;
+
+        /// <summary>
+        /// 进入 host 交互 Prompt 作用域：期间 WriteShellOutput 发出的 O 帧
+        /// 携带 interactive=true。释放返回值即退出并恢复外层状态。
+        /// </summary>
+        internal static IDisposable BeginInteractivePrompt()
+        {
+            t_interactivePromptDepth++;
+            return new InteractivePromptScope();
+        }
+
+        /// <summary>当前线程是否处于 host 交互 Prompt 作用域。</summary>
+        private static bool IsInteractivePromptActive => t_interactivePromptDepth > 0;
+
+        /// <summary>交互 Prompt 作用域退出句柄；重复 Dispose 幂等。</summary>
+        private sealed class InteractivePromptScope : IDisposable
+        {
+            private bool _disposed;
+
+            public void Dispose()
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                _disposed = true;
+                if (ConsoleHost.t_interactivePromptDepth > 0)
+                {
+                    ConsoleHost.t_interactivePromptDepth--;
+                }
+            }
+        }
+
+        /// <summary>
         /// Send a shell-integration event out of band. Never writes OSC to stdout:
         /// arbitrary child processes must not be able to forge command boundaries.
         /// </summary>
@@ -51,7 +92,11 @@ namespace Microsoft.PowerShell
                 return;
             }
 
-            s_shellEvents.WriteOutput(newLine ? text + Environment.NewLine : text);
+            // 只有宿主交互 Prompt 作用域内的写入才带 interactive=true；
+            // 提示文本本身仍作为命令可见输出，不做文本过滤或猜测。
+            s_shellEvents.WriteOutput(
+                newLine ? text + Environment.NewLine : text,
+                IsInteractivePromptActive);
         }
 
         /// <summary>
@@ -414,7 +459,7 @@ namespace Microsoft.PowerShell
         /// published without an active command id, so prompt/input echo is
         /// excluded by construction.
         /// </summary>
-        internal void WriteOutput(string text)
+        internal void WriteOutput(string text, bool interactive)
         {
             if (!_enabled || string.IsNullOrEmpty(text))
             {
@@ -456,7 +501,9 @@ namespace Microsoft.PowerShell
                         + JsonSerializer.Serialize(commandId)
                         + ",\"data\":\""
                         + encoded
-                        + "\"}";
+                        + "\""
+                        + (interactive ? ",\"interactive\":true" : string.Empty)
+                        + "}";
                     lock (_outputDrainLock)
                     {
                         _pendingOutput++;

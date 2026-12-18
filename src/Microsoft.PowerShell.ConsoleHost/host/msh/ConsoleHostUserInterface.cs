@@ -227,6 +227,16 @@ namespace Microsoft.PowerShell
         /// </exception>
         public override SecureString ReadLineAsSecureString()
         {
+            // Read-Host -AsSecureString/-MaskInput 无 Prompt 时直接走这里：
+            // 作用域内由 host 写入的提示与掩码回显 O 帧标 interactive=true。
+            using (ConsoleHost.BeginInteractivePrompt())
+            {
+                return ReadLineAsSecureStringCore();
+            }
+        }
+
+        private SecureString ReadLineAsSecureStringCore()
+        {
             HandleThrowOnReadAndPrompt();
 
             // we lock here so that multiple threads won't interleave the various reads and writes here.

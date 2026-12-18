@@ -57,6 +57,26 @@ namespace Microsoft.PowerShell
             PSCredentialTypes allowedCredentialTypes,
             PSCredentialUIOptions options)
         {
+            using (ConsoleHost.BeginInteractivePrompt())
+            {
+                return PromptForCredentialCore(
+                    caption,
+                    message,
+                    userName,
+                    targetName,
+                    allowedCredentialTypes,
+                    options);
+            }
+        }
+
+        private PSCredential PromptForCredentialCore(
+            string caption,
+            string message,
+            string userName,
+            string targetName,
+            PSCredentialTypes allowedCredentialTypes,
+            PSCredentialUIOptions options)
+        {
             PSCredential cred = null;
             SecureString password = null;
             string userPrompt = null;
