@@ -2650,6 +2650,14 @@ namespace Microsoft.PowerShell
                             }
 
                             ui.Write(prompt);
+#if UNIX
+                            if (c.SupportsVirtualTerminal)
+                            {
+                                // enable DECCKM as .NET requires cursor keys to emit VT for Console class.
+                                // 在 A..B prompt 窗口内写出并随下方同步排空，不落入 B..I 后台证据窗口。
+                                c.Write(DECCKM_ON);
+                            }
+#endif
                             // 让 service 先把 prompt 字节应用完，再把 B 作为 prompt
                             // 窗口结束；否则并发 PTY 泵可能把 prompt 字节误判成
                             // D 后的后台输出。
@@ -2658,13 +2666,10 @@ namespace Microsoft.PowerShell
                             // console 的写者；B 只报告 OS 事实，不解析文本。
                             WriteShellEvent("B", ptyWriters: ConsoleHostPtyWriters.Probe());
                         }
-
 #if UNIX
-                        if (c.SupportsVirtualTerminal)
-                        {
-                            // enable DECCKM as .NET requires cursor keys to emit VT for Console class
-                            c.Write(DECCKM_ON);
-                        }
+                        // NoPrompt（重定向 stdin 服务模式）不写 prompt、没有 A/B 窗口；
+                        // 不写 DECCKM_ON：该模式不编辑输入行，且写入会落在上一条 D 后、
+                        // 本次 I 前的后台证据窗口里造成假阳性。
 #endif
 
                         // 输入行回显从 ReadLine 开始；I 之后的 PTY 字节属于
